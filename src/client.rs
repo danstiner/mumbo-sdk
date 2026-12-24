@@ -73,7 +73,7 @@ pub enum SelfDeafStatus {
 pub struct Connection {
     pub client: MumbleClient,
 
-    // All incoming events! For debug.
+    // All incoming events except `CryptSetup`! For debug.
     pub debug: broadcast::Receiver<ServerToClientMessage>,
 
     // Audio packets, ready for decoding.
@@ -241,7 +241,8 @@ async fn connect_over(
                     // Pings are verbose.
                     log::trace!("Received server message: {:?}", msg);
                 } else if let ServerToClientMessage::CryptSetup(_) = msg {
-                    // Do not log crypto keys!
+                    // Do not log or broadcast crypto keys!
+                    return;
                 } else {
                     log::debug!("Received server message: {:?}", msg);
                 }
@@ -1196,6 +1197,31 @@ mod tests {
             received.len(),
             4,
             "Version, two UserStates, ServerSync: {received:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn debug_stream_leaves_out_the_voice_key() {
+        let (connecting, mut server) = start();
+        server.greet().await;
+        server.send(ServerCrypt::setup()).await;
+        server.sync().await;
+        let mut connection = tokio::time::timeout(TIMEOUT, connecting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let mut received = Vec::new();
+        while let Ok(message) = connection.debug.try_recv() {
+            received.push(message);
+        }
+
+        assert!(
+            !received
+                .iter()
+                .any(|m| matches!(m, ServerToClientMessage::CryptSetup(_))),
+            "{received:?}"
         );
     }
 
