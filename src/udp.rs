@@ -166,6 +166,18 @@ impl UdpVoice {
             }
             // Only the server's nonce: it is resyncing us.
             (None, None, Some(server_nonce)) => {
+                // A reply answers a request made while nothing decrypted. If a packet has
+                // decrypted since, the stream is back in step, and the reply is older than
+                // that packet: adopting it could move the replay window back behind packets
+                // already accepted, and let them be replayed.
+                let in_step = self
+                    .last_good
+                    .zip(self.last_resync_request)
+                    .is_some_and(|(good, asked)| good > asked);
+                if in_step {
+                    log::debug!("Ignoring a nonce resync: packets decrypt again");
+                    return None;
+                }
                 if let Some(crypt) = &mut self.crypt
                     && !crypt.set_decrypt_iv(server_nonce)
                 {
@@ -370,6 +382,11 @@ pub(crate) mod testing {
             }
         }
 
+        /// What the server would answer a resync request with right now.
+        pub fn nonce(&self) -> Vec<u8> {
+            self.0.encrypt_iv().to_vec()
+        }
+
         /// Encrypts a message of UDP type `kind` into a datagram.
         pub fn seal(&mut self, kind: u8, message: &impl Message) -> Vec<u8> {
             let mut plain = vec![kind];
@@ -540,6 +557,42 @@ mod tests {
             matches!(udp.on_datagram(&bad(), later), Command::Nothing),
             "rate-limited"
         );
+    }
+
+    /// A reply only helps a stream that is out of step. One that has decrypted a packet since
+    /// it asked is back in step, and its reply names a nonce from before those packets: taken
+    /// at its word, it would move the window back behind them and let them be replayed.
+    #[tokio::test]
+    async fn a_resync_reply_is_ignored_once_packets_decrypt_again() {
+        let start = Instant::now();
+        let (mut udp, _socket) = keyed(start).await;
+        let mut server = ServerCrypt::new();
+        // After a quiet spell, one datagram that does not decrypt makes us ask.
+        let mut wrong = ServerCrypt::keyed(&[9; 16], &SERVER_NONCE);
+        let asked = start + RESYNC_AFTER + Duration::from_millis(1);
+        assert!(matches!(
+            udp.on_datagram(&pong(&mut wrong), asked),
+            Command::RequestResync(_)
+        ));
+
+        // The server builds its reply now, then keeps sending, and those packets beat it here.
+        let reply = raw::CryptSetup {
+            server_nonce: Some(server.nonce()),
+            ..Default::default()
+        };
+        let later = asked + Duration::from_millis(100);
+        let packets: Vec<_> = (0..70).map(|_| pong(&mut server)).collect();
+        for packet in &packets {
+            udp.on_datagram(packet, later);
+        }
+        assert_eq!(udp.stats().good, 70);
+
+        assert!(udp.on_crypt_setup(&reply, later).await.is_none());
+        for packet in &packets {
+            udp.on_datagram(packet, later);
+        }
+        assert_eq!(udp.stats().good, 70, "a replayed packet was accepted");
+        assert_eq!(udp.stats().resync, 0);
     }
 
     #[tokio::test]
